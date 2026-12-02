@@ -1,0 +1,573 @@
+import os
+import sys
+import shutil
+import subprocess
+import time
+
+from PySide6.QtCore import QProcess, Qt
+from PySide6.QtWidgets import (
+    QApplication,
+    QMainWindow,
+    QTextEdit,
+    QPushButton,
+    QFileDialog,
+    QWidget,
+    QVBoxLayout,
+    QHBoxLayout,
+    QMessageBox,
+    QComboBox,
+    QLabel,
+    QSplitter,
+    QFrame,
+)
+
+
+class MyIDE(QMainWindow):
+    def __init__(self):
+        super().__init__()
+
+        self.setWindowTitle("My Universal IDE")
+        self.resize(1250, 820)
+        self.setMinimumSize(900, 650)
+        self.setStyleSheet("""
+            QMainWindow, QWidget {
+                background: #eaf6ff;
+                color: #1e293b;
+                font-family: Segoe UI, Arial;
+                font-size: 10pt;
+            }
+            QLabel { color: #1e293b; }
+
+            /* Light-blue borders throughout the interface */
+            QPushButton {
+                background: #cbeafe;
+                color: #1e293b;
+                border: 1px solid #7dd3fc;
+                border-radius: 7px;
+                padding: 8px 14px;
+                font-weight: 600;
+            }
+            QPushButton:hover { background: #b6e0fe; border-color: #38bdf8; }
+            QPushButton:pressed { background: #93c5fd; }
+            QPushButton:disabled { color: #64748b; background: #e2e8f0; }
+
+            /* White selectable and editable fields */
+            QComboBox, QLineEdit, QSpinBox, QDoubleSpinBox, QDateEdit, QTimeEdit {
+                background: #ffffff;
+                color: #111827;
+                border: 1px solid #7dd3fc;
+                border-radius: 6px;
+                padding: 7px 10px;
+                min-height: 22px;
+                selection-background-color: #bae6fd;
+                selection-color: #0f172a;
+            }
+            QComboBox:hover, QLineEdit:hover, QSpinBox:hover, QDoubleSpinBox:hover,
+            QDateEdit:hover, QTimeEdit:hover { border-color: #38bdf8; }
+            QComboBox:focus, QLineEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus,
+            QDateEdit:focus, QTimeEdit:focus { border: 2px solid #38bdf8; }
+            QComboBox QAbstractItemView {
+                background: #ffffff;
+                color: #111827;
+                border: 1px solid #7dd3fc;
+                selection-background-color: #bae6fd;
+                selection-color: #0f172a;
+            }
+            QComboBox QLineEdit { background: #ffffff; color: #111827; border: none; }
+
+            /* Both code editor and output are white, with dark readable text */
+            QTextEdit, QPlainTextEdit {
+                background: #ffffff;
+                color: #111827;
+                border: 1px solid #7dd3fc;
+                border-radius: 8px;
+                padding: 12px;
+                selection-background-color: #bae6fd;
+                selection-color: #0f172a;
+                font-family: Consolas, Cascadia Code, monospace;
+                font-size: 10.5pt;
+            }
+            QTextEdit:focus, QPlainTextEdit:focus { border: 2px solid #38bdf8; }
+            QSplitter::handle { background: #bfdbfe; height: 5px; }
+            QSplitter::handle:hover { background: #38bdf8; }
+            QScrollBar:vertical, QScrollBar:horizontal { background: #e2e8f0; border: 1px solid #7dd3fc; }
+            QScrollBar::handle:vertical, QScrollBar::handle:horizontal { background: #7dd3fc; border-radius: 4px; min-height: 20px; min-width: 20px; }
+        """)
+
+        self.current_file = None
+        self.execution_mode = None
+        self.executable_path = None
+        self.arduino_sketch_folder = None
+        self.arduino_compile_started_at = 0
+
+        self.file_header = QLabel("UNIBOARD  /  Untitled")
+        self.file_header.setMinimumHeight(64)
+        self.file_header.setStyleSheet("""
+            QLabel {
+                background: #bfdbfe;
+                color: #1e293b;
+                font-size: 22px;
+                font-weight: 800;
+                padding: 14px 20px;
+                border: 1px solid #7dd3fc;
+                border-left: 4px solid #7dd3fc;
+                border-radius: 10px;
+            }
+        """)
+
+        self.process = QProcess(self)
+        self.process.readyReadStandardOutput.connect(self.read_output)
+        self.process.readyReadStandardError.connect(self.read_error)
+        self.process.finished.connect(self.process_finished)
+        self.process.errorOccurred.connect(self.process_error)
+
+        # Language selector
+        self.language_box = QComboBox()
+        self.language_box.addItems(["Python", "C", "C++", "Arduino"])
+        self.language_box.currentTextChanged.connect(self.change_language)
+
+        # Platform selector and common board targets.
+        self.platform_box = QComboBox()
+        self.platform_box.addItems(["Arduino", "ESP32", "STM32"])
+        self.platform_box.setToolTip("Choose which board platform to build for")
+        self.platform_box.currentTextChanged.connect(self.change_platform)
+
+        self.board_box = QComboBox()
+        self.board_box.setToolTip("Choose the board connected to your computer")
+        self.populate_boards("Arduino")
+
+        # Editable serial port: choose a detected port or type it manually (e.g. COM3).
+        self.port_box = QComboBox()
+        self.port_box.setEditable(True)
+        self.port_box.setMinimumWidth(100)
+        self.port_box.setToolTip("Select or type the Arduino port, for example COM3")
+        refresh_ports_btn = QPushButton("Refresh Ports")
+        refresh_ports_btn.clicked.connect(self.refresh_ports)
+
+        self.editor = QTextEdit()
+        self.editor.setPlaceholderText("Start writing code here…")
+        self.editor.setTabStopDistance(4 * self.editor.fontMetrics().horizontalAdvance(" "))
+
+        self.output = QTextEdit()
+        self.output.setReadOnly(True)
+        self.output.setPlaceholderText("Build logs, compiler messages, and program output will appear here…")
+        self.output.setMinimumHeight(140)
+
+        new_btn = QPushButton("New")
+        open_btn = QPushButton("Open")
+        save_btn = QPushButton("Save")
+        run_btn = QPushButton("▶  Run / Upload")
+        run_btn.setStyleSheet("QPushButton { background: #cbeafe; border-color: #7dd3fc; color: #1e293b; } QPushButton:hover { background: #b6e0fe; }")
+        stop_btn = QPushButton("■  Stop")
+        stop_btn.setStyleSheet("QPushButton { background: #cbeafe; border-color: #7dd3fc; color: #1e293b; } QPushButton:hover { background: #b6e0fe; }")
+
+        new_btn.clicked.connect(self.new_file)
+        open_btn.clicked.connect(self.open_file)
+        save_btn.clicked.connect(self.save_file)
+        run_btn.clicked.connect(self.run_code)
+        stop_btn.clicked.connect(self.stop_code)
+
+        # Main actions toolbar
+        controls = QHBoxLayout()
+        controls.setSpacing(8)
+        controls.addWidget(new_btn)
+        controls.addWidget(open_btn)
+        controls.addWidget(save_btn)
+        controls.addSpacing(10)
+        controls.addWidget(QLabel("LANGUAGE"))
+        self.language_box.setMinimumWidth(130)
+        controls.addWidget(self.language_box)
+        controls.addStretch(1)
+        controls.addWidget(run_btn)
+        controls.addWidget(stop_btn)
+
+        # Dedicated Arduino configuration panel
+        arduino_panel = QFrame()
+        arduino_panel.setObjectName("arduinoPanel")
+        arduino_panel.setStyleSheet("QFrame#arduinoPanel { background: #dbeafe; border: 1px solid #7dd3fc; border-radius: 9px; }")
+        arduino_controls = QHBoxLayout(arduino_panel)
+        arduino_controls.setContentsMargins(14, 10, 14, 10)
+        arduino_controls.setSpacing(10)
+        arduino_title = QLabel("BOARD SETUP")
+        arduino_title.setStyleSheet("font-weight: 800; color: #1e293b; letter-spacing: 1px;")
+        arduino_controls.addWidget(arduino_title)
+        arduino_controls.addWidget(QLabel("Platform"))
+        arduino_controls.addWidget(self.platform_box)
+        arduino_controls.addSpacing(4)
+        arduino_controls.addWidget(QLabel("Board"))
+        self.board_box.setMinimumWidth(250)
+        arduino_controls.addWidget(self.board_box, 2)
+        arduino_controls.addWidget(QLabel("Port"))
+        self.port_box.setMinimumWidth(140)
+        arduino_controls.addWidget(self.port_box, 1)
+        arduino_controls.addWidget(refresh_ports_btn)
+
+        # Resizable editor and output panes
+        self.editor.setMinimumHeight(260)
+        self.output.setMinimumHeight(140)
+        editor_panel = QWidget()
+        editor_layout = QVBoxLayout(editor_panel)
+        editor_layout.setContentsMargins(0, 0, 0, 0)
+        editor_layout.setSpacing(7)
+        editor_label = QLabel("  CODE EDITOR")
+        editor_label.setStyleSheet("font-weight: 800; color: #1e293b; letter-spacing: 1px;")
+        editor_layout.addWidget(editor_label)
+        editor_layout.addWidget(self.editor)
+
+        output_panel = QWidget()
+        output_layout = QVBoxLayout(output_panel)
+        output_layout.setContentsMargins(0, 0, 0, 0)
+        output_layout.setSpacing(7)
+        output_label = QLabel("  OUTPUT  /  BUILD LOG")
+        output_label.setStyleSheet("font-weight: 800; color: #1e293b; letter-spacing: 1px;")
+        output_layout.addWidget(output_label)
+        output_layout.addWidget(self.output)
+
+        self.panes = QSplitter()
+        self.panes.setOrientation(Qt.Orientation.Vertical)
+        self.panes.addWidget(editor_panel)
+        self.panes.addWidget(output_panel)
+        self.panes.setStretchFactor(0, 4)
+        self.panes.setStretchFactor(1, 1)
+        self.panes.setSizes([570, 190])
+
+        layout = QVBoxLayout()
+        layout.setContentsMargins(16, 16, 16, 12)
+        layout.setSpacing(12)
+        layout.addWidget(self.file_header)
+        layout.addLayout(controls)
+        layout.addWidget(arduino_panel)
+        layout.addWidget(self.panes, 1)
+
+        self.status_label = QLabel("Ready  •  Choose a language and open or create a file")
+        self.status_label.setStyleSheet("color: #475569; padding: 4px 2px;")
+        layout.addWidget(self.status_label)
+
+        container = QWidget()
+        container.setLayout(layout)
+        self.setCentralWidget(container)
+
+        self.update_file_header()
+        self.change_language(self.language_box.currentText())
+
+    def update_file_header(self):
+        file_name = os.path.basename(self.current_file) if self.current_file else "Untitled"
+        self.file_header.setText(f"UNIBOARD  /  {file_name}")
+        self.setWindowTitle(f"{file_name} - My Universal IDE")
+
+    def change_language(self, language):
+        self.editor.setPlaceholderText(f"Start writing {language} code here…")
+        if hasattr(self, "status_label"):
+            self.status_label.setText(f"Ready  •  Language: {language}")
+        board_enabled = language == "Arduino"
+        self.platform_box.setEnabled(board_enabled)
+        self.board_box.setEnabled(board_enabled)
+        self.port_box.setEnabled(board_enabled)
+
+    def populate_boards(self, platform):
+        """Populate common FQBN targets for the selected embedded platform."""
+        boards = {
+            "Arduino": [
+                ("Arduino Uno", "arduino:avr:uno"),
+                ("Arduino Mega 2560", "arduino:avr:mega"),
+                ("Arduino Nano (ATmega328P)", "arduino:avr:nano"),
+                ("Arduino Leonardo", "arduino:avr:leonardo"),
+                ("Arduino Uno R4 Minima", "arduino:renesas_uno:minima"),
+                ("Arduino Uno R4 WiFi", "arduino:renesas_uno:unor4wifi"),
+            ],
+            "ESP32": [
+                ("ESP32 Dev Module", "esp32:esp32:esp32"),
+                ("ESP32-S3 Dev Module", "esp32:esp32:esp32s3"),
+                ("ESP32-C3 Dev Module", "esp32:esp32:esp32c3"),
+                ("ESP32-C6 Dev Module", "esp32:esp32:esp32c6"),
+            ],
+            "STM32": [
+                ("STM32 Blue Pill F103C8", "STMicroelectronics:stm32:GenF1:pnum=BLUEPILL_F103C8"),
+                ("STM32 Nucleo-F401RE", "STMicroelectronics:stm32:GenF4:pnum=NUCLEO_F401RE"),
+                ("STM32 Nucleo-F103RB", "STMicroelectronics:stm32:GenF1:pnum=NUCLEO_F103RB"),
+            ],
+        }
+        self.board_box.clear()
+        for label, fqbn in boards.get(platform, []):
+            self.board_box.addItem(label, fqbn)
+
+    def change_platform(self, platform):
+        self.populate_boards(platform)
+        if hasattr(self, "status_label"):
+            self.status_label.setText(f"Board platform: {platform}  •  Select a board")
+
+    def detect_language(self, path):
+        extension = os.path.splitext(path)[1].lower()
+        languages = {
+            ".py": "Python",
+            ".c": "C",
+            ".cpp": "C++",
+            ".cc": "C++",
+            ".cxx": "C++",
+            ".ino": "Arduino",
+        }
+        return languages.get(extension)
+
+    def new_file(self):
+        self.editor.clear()
+        self.current_file = None
+        self.output.clear()
+        self.update_file_header()
+
+    def open_file(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Open File",
+            "",
+            "Supported Files (*.py *.c *.cpp *.cc *.cxx *.ino);;"
+            "Python Files (*.py);;C Files (*.c);;C++ Files (*.cpp *.cc *.cxx);;"
+            "Arduino Sketches (*.ino);;All Files (*)",
+        )
+        if not path:
+            return
+        try:
+            with open(path, "r", encoding="utf-8") as file:
+                self.editor.setPlainText(file.read())
+            self.current_file = path
+            self.update_file_header()
+            language = self.detect_language(path)
+            if language:
+                self.language_box.setCurrentText(language)
+        except OSError as error:
+            QMessageBox.critical(self, "Open Error", str(error))
+
+    def save_file(self):
+        if not self.current_file:
+            filters = (
+                "Python Files (*.py);;C Files (*.c);;C++ Files (*.cpp);;"
+                "Arduino Sketches (*.ino);;All Files (*)"
+            )
+            path, selected_filter = QFileDialog.getSaveFileName(self, "Save File", "", filters)
+            if not path:
+                return False
+            # Add a suitable extension if the user selected a file type but omitted it.
+            if not os.path.splitext(path)[1]:
+                if "Arduino" in selected_filter:
+                    path += ".ino"
+                elif "Python" in selected_filter:
+                    path += ".py"
+                elif "C++" in selected_filter:
+                    path += ".cpp"
+                elif "C Files" in selected_filter:
+                    path += ".c"
+            self.current_file = path
+
+        try:
+            with open(self.current_file, "w", encoding="utf-8") as file:
+                file.write(self.editor.toPlainText())
+            self.update_file_header()
+            language = self.detect_language(self.current_file)
+            if language:
+                self.language_box.setCurrentText(language)
+            return True
+        except OSError as error:
+            QMessageBox.critical(self, "Save Error", str(error))
+            return False
+
+    def get_arduino_cli(self):
+        """Return the Arduino CLI executable path if it is installed and on PATH."""
+        return shutil.which("arduino-cli") or shutil.which("arduino-cli.exe")
+
+    def refresh_ports(self):
+        cli = self.get_arduino_cli()
+        if not cli:
+            QMessageBox.warning(
+                self,
+                "Arduino CLI not found",
+                "Windows cannot find arduino-cli. Install Arduino CLI and add its folder to PATH, "
+                "then restart this IDE. You can also run arduino-cli board list in a new terminal to test it.",
+            )
+            return
+        try:
+            result = subprocess.run(
+                [cli, "board", "list"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=15,
+                check=False,
+            )
+            if result.returncode != 0:
+                self.output.append(result.stderr or result.stdout or "Could not list Arduino ports.")
+                return
+            found = []
+            for line in result.stdout.splitlines():
+                line = line.strip()
+                if not line or line.lower().startswith("port") or line.startswith("-"):
+                    continue
+                # CLI table rows begin with the port name (COM3, /dev/ttyACM0, etc.).
+                port = line.split()[0]
+                if port not in found:
+                    found.append(port)
+            previous = self.port_box.currentText().strip()
+            self.port_box.clear()
+            self.port_box.addItems(found)
+            if previous:
+                self.port_box.setCurrentText(previous)
+            elif found:
+                self.port_box.setCurrentIndex(0)
+            if not found:
+                self.output.append("No Arduino port detected. Connect the board and click Refresh Ports.")
+        except (OSError, subprocess.SubprocessError) as error:
+            self.output.append(f"Port scan failed: {error}")
+
+    def run_code(self):
+        if self.process.state() != QProcess.ProcessState.NotRunning:
+            return
+        if not self.save_file():
+            return
+
+        language = self.detect_language(self.current_file)
+        if language is None:
+            QMessageBox.warning(self, "Unsupported File", "Save the file as .py, .c, .cpp, .cc, .cxx, or .ino")
+            return
+
+        self.language_box.setCurrentText(language)
+        self.output.clear()
+        if hasattr(self, "status_label"):
+            self.status_label.setText(f"Working  •  {language}")
+        self.process.setWorkingDirectory(os.path.dirname(self.current_file) or os.getcwd())
+
+        if language == "Python":
+            self.execution_mode = "python"
+            self.output.append("Running Python program...\n")
+            self.process.start(sys.executable, [self.current_file])
+
+        elif language in ("C", "C++"):
+            compiler = "gcc" if language == "C" else "g++"
+            self.executable_path = os.path.splitext(self.current_file)[0] + "_ide.exe"
+            self.execution_mode = "compile"
+            self.output.append(f"Compiling {language} program...\n")
+            self.process.start(compiler, [self.current_file, "-o", self.executable_path])
+
+        elif language == "Arduino":
+            cli = self.get_arduino_cli()
+            if not cli:
+                QMessageBox.warning(
+                    self,
+                    "Arduino CLI not found",
+                    "arduino-cli is not installed or is not in PATH. Install it, add its folder to PATH, "
+                    "then restart VS Code/UNIBOARD.",
+                )
+                self.execution_mode = None
+                return
+
+            sketch_name = os.path.splitext(os.path.basename(self.current_file))[0]
+            sketch_folder = os.path.dirname(self.current_file)
+            if os.path.basename(sketch_folder).lower() != sketch_name.lower():
+                QMessageBox.warning(
+                    self,
+                    "Arduino sketch folder name mismatch",
+                    "Arduino CLI requires the .ino file to be inside a folder with the same name.\n\n"
+                    f"Make a folder named '{sketch_name}', put '{os.path.basename(self.current_file)}' inside it, "
+                    "then open the .ino file from that folder.\n\n"
+                    "Example: MySketch\\MySketch.ino",
+                )
+                self.execution_mode = None
+                return
+
+            port = self.port_box.currentText().strip()
+            if not port:
+                QMessageBox.warning(self, "Select Port", "Connect your Arduino and select or type its port (for example, COM3).")
+                self.execution_mode = None
+                return
+
+            fqbn = self.board_box.currentData()
+            self.arduino_sketch_folder = sketch_folder
+            self.arduino_compile_started_at = time.time()
+            self.execution_mode = "arduino_compile"
+            self.output.append(f"Compiling Arduino sketch for {self.board_box.currentText()} ({fqbn})...\n")
+            self.output.append("Requesting exported firmware binaries (including .hex when supported)...\n")
+            self.process.start(cli, ["compile", "--fqbn", fqbn, "--export-binaries", sketch_folder])
+
+    def read_output(self):
+        data = self.process.readAllStandardOutput()
+        self.output.insertPlainText(bytes(data).decode("utf-8", errors="replace"))
+
+    def read_error(self):
+        data = self.process.readAllStandardError()
+        self.output.insertPlainText(bytes(data).decode("utf-8", errors="replace"))
+
+    def process_finished(self, exit_code, exit_status):
+        if self.execution_mode == "compile":
+            if exit_code == 0:
+                self.output.append("\nCompilation successful.\nRunning program...\n")
+                self.execution_mode = "run"
+                self.process.start(self.executable_path, [])
+            else:
+                self.output.append("\nCompilation failed.")
+                self.status_label.setText("Build failed  •  See output for details")
+                self.execution_mode = None
+
+        elif self.execution_mode == "arduino_compile":
+            if exit_code == 0:
+                cli = self.get_arduino_cli()
+                port = self.port_box.currentText().strip()
+                fqbn = self.board_box.currentData()
+                # Arduino AVR boards (such as Uno, Mega, and classic Nano) produce Intel HEX.
+                # ESP32 and most STM32 targets generally produce .bin/.elf instead.
+                hex_files = []
+                scan_root = self.arduino_sketch_folder or ""
+                for root, _, files in os.walk(scan_root):
+                    for filename in files:
+                        if filename.lower().endswith(".hex"):
+                            full_path = os.path.join(root, filename)
+                            try:
+                                if os.path.getmtime(full_path) >= self.arduino_compile_started_at - 2:
+                                    hex_files.append(full_path)
+                            except OSError:
+                                pass
+
+                if hex_files:
+                    hex_files.sort(key=os.path.getmtime, reverse=True)
+                    self.output.append("\nHEX firmware generated:\n" + hex_files[0] + "\n")
+                    if len(hex_files) > 1:
+                        self.output.append(f"({len(hex_files)} HEX files found; showing the newest.)\n")
+                else:
+                    self.output.append("\nNo .hex file was produced for this target. ESP32 and many STM32 boards use .bin/.elf firmware instead; AVR boards such as Uno/Mega/classic Nano normally produce .hex.\n")
+
+                self.output.append("\nCompilation successful. Uploading to board...\n")
+                self.execution_mode = "arduino_upload"
+                self.process.start(cli, ["upload", "-p", port, "--fqbn", fqbn, self.arduino_sketch_folder])
+            else:
+                self.output.append("\nArduino compilation failed. Check the board selection and compiler messages above.")
+                self.status_label.setText("Arduino build failed  •  See output for details")
+                self.execution_mode = None
+
+        elif self.execution_mode == "arduino_upload":
+            if exit_code == 0:
+                self.output.append("\nUpload successful. Arduino sketch is now running on the board.")
+                self.status_label.setText("Upload successful  •  Board is running the sketch")
+            else:
+                self.output.append("\nUpload failed. Check the selected board, port, USB cable, and board drivers.")
+                self.status_label.setText("Upload failed  •  Check board and port")
+            self.execution_mode = None
+
+        elif self.execution_mode in ("python", "run"):
+            self.output.append(f"\nProgram finished. Exit code: {exit_code}")
+            self.status_label.setText(f"Finished  •  Exit code {exit_code}")
+            self.execution_mode = None
+
+    def process_error(self, error):
+        self.output.append(f"\nExecution error: {self.process.errorString()}")
+        self.execution_mode = None
+
+    def stop_code(self):
+        if self.process.state() != QProcess.ProcessState.NotRunning:
+            self.process.kill()
+            self.output.append("\nProcess stopped.")
+            self.status_label.setText("Stopped")
+            self.execution_mode = None
+
+
+if __name__ == "__main__":
+    app = QApplication(sys.argv)
+    window = MyIDE()
+    window.show()
+    sys.exit(app.exec())
